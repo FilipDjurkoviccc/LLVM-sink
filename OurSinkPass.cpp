@@ -1,13 +1,11 @@
 #include "llvm/Pass.h"
+#include "llvm/Analysis/LoopInfo.h"
 #include "llvm/IR/Function.h"
-#include "llvm/IR/Instruction.h"
-#include "llvm/IR/Instruction.h"
-#include "llvm/IR/IRBuilder.h"
-#include "llvm/IR/Operator.h"
+#include "llvm/IR/Instructions.h"
 #include "llvm/Support/raw_ostream.h"
-#include <vector>
-#include <iostream>
+#include <algorithm>
 #include <unordered_set>
+#include <vector>
 
 using namespace llvm;
 
@@ -15,264 +13,141 @@ namespace {
   struct OurSinkPass : public FunctionPass {
     static char ID;
     OurSinkPass() : FunctionPass(ID) {}
-    // std::vector<BasicBlock*> FunctionBB;
-    // std::unordered_map<BasicBlock*, std::vector<BasicBlock*>> Graph;
-    // std::unordered_map<BasicBlock*, std::vector<Instruction*>> BBUses;
-    // std::unordered_map<BasicBlock*, std::vector<std::pair<BasicBlock*, Instruction*>>> Uses;
-    // std::unordered_set<BasicBlock*> Visited;
 
-    bool Changed;
-    // BB u kojima se pojavljuje instrukcija
-    std::vector<BasicBlock*> Occurencess;
+    // blocks in which the instruction is used
+    std::vector<BasicBlock*> Occurrences;
+    LoopInfo *LI;
+
+    void getAnalysisUsage(AnalysisUsage &AU) const override {
+      AU.addRequired<LoopInfoWrapperPass>();
+      // we only move and clone instructions, the CFG stays the same
+      AU.setPreservesCFG();
+    }
 
     bool SafeToSink(Instruction *I){
-      if (I->isTerminator() || isa<PHINode>(I) || isa<AllocaInst>(I) || isa<CallInst>(I)){
-        return false;
+      // instructions that access memory or have side effects
+      // could change the behavior of the program if moved
+      return !(I->isTerminator() || isa<PHINode>(I) || isa<AllocaInst>(I) ||
+               isa<CallInst>(I) || I->isEHPad() ||
+               I->mayReadOrWriteMemory() || I->mayHaveSideEffects());
+    }
+
+    // The block in which a use actually happens. A PHI node reads its value
+    // on the incoming edge, so that use belongs to the incoming block.
+    BasicBlock *getUseBlock(Use &U){
+      Instruction *UI = cast<Instruction>(U.getUser());
+      if (PHINode *PN = dyn_cast<PHINode>(UI)){
+        return PN->getIncomingBlock(U);
       }
-      
+      return UI->getParent();
+    }
+
+    // Collects the blocks in which this instruction is used.
+    // Returns false if some use prevents sinking.
+    bool getUsedBlocks(Instruction *I){
+      std::unordered_set<BasicBlock*> exists;
+      BasicBlock *ParentBB = I->getParent();
+
+      for (Use &U : I->uses()){
+        BasicBlock *UseBB = getUseBlock(U);
+
+        // the value is needed in the parent block (or on an edge leaving it),
+        // or nothing can be inserted into the block (catchswitch)
+        if (UseBB == ParentBB || UseBB->getTerminator()->isEHPad()){
+          return false;
+        }
+
+        if (exists.insert(UseBB).second){
+          Occurrences.push_back(UseBB);
+        }
+      }
       return true;
     }
 
-    // void dfs(BasicBlock *BB){
-    //   if(Visited.find(BB) != Visited.end()){
-    //     return;
-    //   }
-    //   for(Instruction &I : *BB){
-    //     errs() << "Instruction name " << I.getOpcodeName() << "\n";
-    //     if(!SafeToSink(&I)){
-    //      continue;
-    //     }
-    //     // trazimo gde se ovo koristi u prethodnim BB
-    //     for(auto &pair : BBUses){
-    //       if(pair.first == BB){
-    //         continue;
-    //       }
-    //       for(Instruction *IBB : pair.second){
-    //         for(size_t i = 0; i < I.getNumOperands(); i++){
-    //           if(I.getOperand(i) == IBB){
-    //             // koristi se u ovom BB funckija IBB iz nmp kojeg BasicBlock-a
-    //             errs() << "in this BB Instruction copy is  " << IBB->getOpcodeName() << "\n";
-    //             Uses[BB].push_back({pair.first, IBB}); 
-    //           }
-    //         }
-    //       }
-    //     }
-    //     // kad ti treba u kojem BB se koristi prodjes sve BBUses i nadjes
-    //     // takodje ti trebaju i neki prethodnici.
-
-    //     BBUses[BB].push_back(&I);
-    //   }
-    //   Visited.insert(BB);
-
-    //   if(BranchI *BI = dyn_cast<BranchI>(BB->getTerminator())){
-    //     Graph[BB].push_back(BI->getSuccessor(0));
-    //     dfs(BI->getSuccessor(0));
-    //     if(BI->isConditional()){
-    //       Graph[BB].push_back(BI->getSuccessor(1));
-    //       dfs(BI->getSuccessor(1));
-    //     }
-    //   }
-    // }
-
-    // void CreateGraph(Function *F){
-    //   for(BasicBlock &BB : *F){
-    //     dfs(&BB);
-    //     FunctionBB.push_back(&BB);
-    //   }
-    // }
-
-    // bool runOnFunction(Function &F) override {
-    //   CreateGraph(&F);
-      
-    //   preskacemo prvi basic block
-    //   for(size_t i = 1; i < FunctionBB.size(); i++){
-    //     // Ako nema ponovljenih  
-    //     if(Uses.find(FunctionBB[i]) == Uses.end()){
-    //       continue;
-    //     }
-
-    //     std::vector<std::pair<BasicBlock*, Instruction*>> V = Uses[FunctionBB[i]];
-    //     std::set<Instruction*> InstructionToSkip;
-    //     std::set<Instruction*> Instruction;
-    //     for(size_t j = 0; j < V.size(); j++){
-    //       if(InstructionToSkip.find(V[j].second) != InstructionToSkip.end()){
-    //           Instruction.insert(V[j].second);
-    //       }else{
-    //         InstructionToSkip.insert(V[j].second);
-    //       }
-    //     }
-        
-    //     for(Instruction *I : InstructionToSkip){
-    //       errs() << "Skipping " << I->getOpcodeName() << "\n";
-    //     }
-    //     for(Instruction* I : Instruction){
-    //       errs() << "processing " << I->getOpcodeName() << "\n";
-    //     }
-    //   return true;
-    // }
-    
-
-    // Vraca niz BB-ova gde se ova Instrukcija koristi
-    void getUsedBlocks(Instruction *I){
-      std::unordered_set<BasicBlock*> exists;
-
-      // prolazimo kroz sva koriscenja 
-      // opasnost: moze da koristi i u svom BB pa onda nema smisla sinkovati
-      for(User *U : I->users()){
-        if(Instruction *UI = dyn_cast<Instruction>(U)){
-          // uzimamo BB u kojem se nalazi
-          BasicBlock *BB = UI->getParent();
-          auto it = std::find(exists.begin(), exists.end(), BB);
-          if(it == exists.end()){
-            exists.insert(BB);
-            Occurencess.push_back(BB);
-          }
-        }
-      }
+    // true if moving from BB to Target would put the instruction into a loop
+    bool entersLoop(BasicBlock *BB, BasicBlock *Target){
+      Loop *L = LI->getLoopFor(Target);
+      return L && !L->contains(BB);
     }
 
-
-    inline void reverseVector(std::vector<Instruction*> *InstructionToSink){
-      size_t n = InstructionToSink->size();
-      for(size_t i = 0; i < n/2; i++){
-        std::swap((*InstructionToSink)[i], (*InstructionToSink)[n-i-1]);
-      }
-    }
-
-    // vracamo prvu instrukciju koja koristi nasu instrukciju
-    Instruction *findInsertionPoint(Instruction *I, BasicBlock *ToMoveBB) {
-      std::vector<Instruction*> UIT;
+    // Returns the instruction in BB before which I should be placed:
+    // the first non-PHI user, or the terminator if there is none
+    // (the value is only passed to a PHI node in a successor).
+    Instruction *findInsertionPoint(Instruction *I, BasicBlock *BB){
+      Instruction *InsertPoint = BB->getTerminator();
       for (User *U : I->users()){
-        if (auto *UserInst = dyn_cast<Instruction>(U)){
-          if (UserInst->getParent() == ToMoveBB){
-            UIT.push_back(UserInst);
-          }
-        }
-      }
-        
-      if (UIT.empty()) return nullptr;
-      
-      // trazimo onu koja je prva
-      Instruction *InsertPoint = UIT[0];
-      for (Instruction *User : UIT) {
-        if (User->comesBefore(InsertPoint)) {
-          InsertPoint = User;
+        Instruction *UI = cast<Instruction>(U);
+        if (!isa<PHINode>(UI) && UI->getParent() == BB &&
+            UI->comesBefore(InsertPoint)){
+          InsertPoint = UI;
         }
       }
       return InsertPoint;
     }
 
     bool sinking(BasicBlock *BB){
-      bool sinked = false;
+      bool sunk = false;
 
       std::vector<Instruction*> InstructionsToSink;
-      for(Instruction &I : *BB){
-        // ne mozemo sinkovati phi br i ostale.
-        if(SafeToSink(&I)){
+      for (Instruction &I : *BB){
+        if (SafeToSink(&I)){
           InstructionsToSink.push_back(&I);
         }
       }
 
-      // GRESKA
-      // moramo prvo unazad da iteriramo zbog zavisnosti Irukcija
-      reverseVector(&InstructionsToSink);
-      for(Instruction *I : InstructionsToSink){
+      // iterate backwards because of dependencies between instructions
+      std::reverse(InstructionsToSink.begin(), InstructionsToSink.end());
 
-        // dobijamo sve blokove gde se ova instrukcija koristi
-        Occurencess.clear();
-        getUsedBlocks(I);
-
-        // ako se nigde ne koristi
-        if(Occurencess.empty()){
+      for (Instruction *I : InstructionsToSink){
+        Occurrences.clear();
+        if (!getUsedBlocks(I) || Occurrences.empty()){
           continue;
         }
 
-
-        // nema smisla sinkovati ako se vec koristi u parent blocku.
-        bool usesInParentBB = false;
-        for (BasicBlock *UseBB : Occurencess){
-          if (UseBB == BB){
-            usesInParentBB = true;
-            break;
-          }
-        }
-
-        if (usesInParentBB){
+        // heuristic: limit code growth caused by cloning
+        if (Occurrences.size() > 3){
           continue;
         }
 
-        // nema smisla raditi to ako imamo previse koriscenja.
-        if(Occurencess.size() > 3){
+        // do not sink into a loop
+        if (std::any_of(Occurrences.begin(), Occurrences.end(),
+                        [&](BasicBlock *T){ return entersLoop(BB, T); })){
           continue;
         }
 
-        if(Occurencess.size() == 1){
-          BasicBlock *ToMoveBB = Occurencess[0];
-          Instruction *InsertBefore = findInsertionPoint(I, ToMoveBB);
-  
-          if (!InsertBefore) {
-            // ne bi trebalo nikad da se desi?
-            InsertBefore = ToMoveBB->getTerminator();
-          }
+        // place a clone in every target block except the last one
+        for (size_t i = 0; i + 1 < Occurrences.size(); i++){
+          BasicBlock *Target = Occurrences[i];
+          Instruction *Clone = I->clone();
+          Clone->setName(I->getName());
+          Clone->insertBefore(findInsertionPoint(I, Target));
 
-          I->moveBefore(InsertBefore);
-          sinked = true;
-
-        }else{
-          size_t n = Occurencess.size();
-          // Kopiramo na sva mesta osim zadnjeg
-          for (size_t i = 0; i < n-1; i++){
-
-            BasicBlock *ToMoveBB = Occurencess[i];
-            Instruction *Clone = I->clone();
-            
-            Instruction *InsertBefore = findInsertionPoint(I, ToMoveBB);
-            if (!InsertBefore){
-              InsertBefore = ToMoveBB->getTerminator();
-            }
-            
-            Clone->setName(I->getName());
-            Clone->insertBefore(InsertBefore);
-            
-            // zamenimo sva koriscenja u ovom bloku sa kopijom
-            for (User *U : I->users()){
-              if (Instruction *UserI = dyn_cast<Instruction>(U)){
-                if (UserI->getParent() == ToMoveBB) {
-                  UserI->replaceUsesOfWith(I, Clone);
-                }
-              }
-            }
-          }
-
-          BasicBlock *LastTarget = Occurencess.back();
-          Instruction *InsertPoint = findInsertionPoint(I, LastTarget);
-
-          if (!InsertPoint){
-            InsertPoint = LastTarget->getTerminator();
-          }
-
-          I->moveBefore(InsertPoint);
-          sinked = true;
+          // uses in this block now refer to the clone
+          I->replaceUsesWithIf(Clone, [&](Use &U){
+            return getUseBlock(U) == Target;
+          });
         }
+
+        // the original goes to the last target block
+        I->moveBefore(findInsertionPoint(I, Occurrences.back()));
+        sunk = true;
       }
 
-      // nismo nista sinkovali
-      return sinked;
+      return sunk;
     }
 
+    bool runOnFunction(Function &F) override {
+      LI = &getAnalysis<LoopInfoWrapperPass>().getLoopInfo();
 
-    bool runOnFunction(Function &F) override{
-
-      Changed = false;
-      for(BasicBlock &BB : F){
-        Changed = Changed | sinking(&BB);
+      bool Changed = false;
+      for (BasicBlock &BB : F){
+        Changed |= sinking(&BB);
       }
       return Changed;
     }
-  }; 
-} 
+  };
+}
 
 char OurSinkPass::ID = 0;
 static RegisterPass<OurSinkPass> X("our-sink", "Our simple implementation of SINK",
-                             false,
-                             false);
+                                   false, false);
